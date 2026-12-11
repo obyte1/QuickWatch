@@ -46,13 +46,12 @@ test('Swagger documents every registered HTTP endpoint', () => {
   assert.deepEqual(undocumentedOperations, []);
 });
 
-test('payout account Swagger documents its optional payload and onboarding response', () => {
-  const operation = require('../swagger').paths['/payments/payout-account'].post;
-  const requestBody = operation.requestBody;
-  const schema = requestBody.content['application/json'].schema;
-  const responseSchema = operation.responses['201'].content['application/json'].schema;
-
-  assert.equal(requestBody.required, false);
-  assert.deepEqual(Object.keys(schema.properties).sort(), ['country', 'refreshUrl', 'returnUrl']);
-  assert.deepEqual(responseSchema.required, ['message', 'accountId', 'url']);
+test('payout account Swagger documents the bank details payload', () => {
+  const swagger = require('../swagger');
+  const operation = swagger.paths['/payments/payout-account'].post;
+  assert.equal(operation.requestBody.required, true);
+  assert.deepEqual(
+    swagger.components.schemas.PayoutDetailsInput.required,
+    ['accountHolderName', 'bankName', 'accountNumber', 'routingNumber']
+  );
 });

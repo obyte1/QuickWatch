@@ -181,14 +181,19 @@ const userSchema = new mongose.Schema({
         enum: ['Active', 'pendingReview', 'Rejected', 'Suspended'],
         default: 'Active'
     },
-    stripeAccountId: {
-        type: String,
-        default: ''
-    },
-    payoutAccountStatus: {
-        type: String,
-        enum: ['not_started', 'pending', 'enabled'],
-        default: 'not_started'
+    // Sitter bank details for manual payouts by an admin. Hidden from every
+    // query unless explicitly selected with '+payoutDetails'.
+    payoutDetails: {
+        type: {
+            accountHolderName: { type: String, trim: true },
+            bankName: { type: String, trim: true },
+            accountNumber: { type: String, trim: true },
+            routingNumber: { type: String, trim: true },
+            accountType: { type: String, enum: ['checking', 'savings'] },
+            updatedAt: { type: Date }
+        },
+        default: undefined,
+        select: false
     },
     pushTokens: [{
         token: {

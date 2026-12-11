@@ -149,6 +149,20 @@ router.post('/:id/accept', protect, requireActive, acceptBooking);
  *     responses:
  *       201:
  *         description: Stripe payment page details returned
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 message: { type: string }
+ *                 clientSecret: { type: string, description: Pass to Stripe PaymentSheet }
+ *                 paymentIntentId: { type: string }
+ *                 publishableKey: { type: string, nullable: true, description: Initialise Stripe in the app with this key so it matches the server account and mode }
+ *                 merchantCountryCode: { type: string, example: US }
+ *                 merchantDisplayName: { type: string, example: QuickWatch }
+ *                 amount: { type: number }
+ *                 currency: { type: string, example: usd }
+ *                 payment: { type: object }
  */
 router.post('/:bookingId/confirm-completion', protect, requireActive, createCompletionPaymentIntent);
 

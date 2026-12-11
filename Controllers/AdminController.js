@@ -361,3 +361,56 @@ exports.getPayments = async (req, res) => {
     return res.status(500).json({ message: 'Error fetching payments.', error: error.message });
   }
 };
+
+// Sitter payouts that admins pay manually. Includes the sitter's full bank
+// details, which are hidden everywhere else.
+exports.getPayouts = async (req, res) => {
+  try {
+    const payoutStatus = req.query.payoutStatus || 'requested';
+    const filter = payoutStatus === 'all' ? { payoutStatus: { $ne: 'not_ready' } } : { payoutStatus };
+    const bookings = await Booking.find(filter)
+      .populate('mother', 'FirstName LastName Email')
+      .populate('babysitter', 'FirstName LastName Email Phone payoutDetails')
+      .sort({ payoutRequestedAt: -1, createdAt: -1 });
+
+    const payments = await Payment.find({ booking: { $in: bookings.map((booking) => booking._id) }, status: 'succeeded' });
+    const paymentByBooking = new Map(payments.map((payment) => [payment.booking.toString(), payment]));
+
+    const payouts = bookings.map((booking) => {
+      const payment = paymentByBooking.get(booking._id.toString()) || null;
+      const sitter = booking.babysitter;
+      return {
+        bookingId: booking._id,
+        payoutStatus: booking.payoutStatus,
+        payoutRequestedAt: booking.payoutRequestedAt,
+        amount: payment?.amount ?? booking.totalAmount ?? null,
+        currency: payment?.currency || 'usd',
+        paymentId: payment?._id || null,
+        payoutReference: payment?.payoutReference || '',
+        payoutNote: payment?.payoutNote || '',
+        payoutPaidAt: payment?.payoutPaidAt || null,
+        mother: booking.mother,
+        sitter: sitter ? {
+          _id: sitter._id,
+          FirstName: sitter.FirstName,
+          LastName: sitter.LastName,
+          Email: sitter.Email,
+          Phone: sitter.Phone,
+        } : null,
+        bankDetails: sitter?.payoutDetails?.accountNumber ? {
+          accountHolderName: sitter.payoutDetails.accountHolderName,
+          bankName: sitter.payoutDetails.bankName,
+          accountNumber: sitter.payoutDetails.accountNumber,
+          routingNumber: sitter.payoutDetails.routingNumber,
+          accountType: sitter.payoutDetails.accountType,
+          updatedAt: sitter.payoutDetails.updatedAt,
+        } : null,
+      };
+    });
+
+    return res.status(200).json({ count: payouts.length, payouts });
+  } catch (error) {
+    console.error('getPayouts error:', error);
+    return res.status(500).json({ message: 'Error fetching payouts.', error: error.message });
+  }
+};

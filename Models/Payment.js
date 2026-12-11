@@ -49,6 +49,23 @@ const paymentSchema = new mongoose.Schema({
     type: String,
     default: ''
   },
+  payoutReference: {
+    type: String,
+    default: ''
+  },
+  payoutNote: {
+    type: String,
+    default: ''
+  },
+  payoutPaidAt: {
+    type: Date,
+    default: null
+  },
+  payoutPaidBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
   stripeRefundId: {
     type: String,
     default: ''

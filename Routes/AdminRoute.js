@@ -13,6 +13,7 @@ const {
 	rejectBabysitterRequest,
 	getBookings,
 	getPayments,
+	getPayouts,
 } = require('../Controllers/AdminController');
 const { getAdminBookingChat } = require('../Controllers/ChatController');
 
@@ -258,5 +259,51 @@ router.get('/bookings/:bookingId/chat', getAdminBookingChat);
  *       200: { description: Payments returned }
  */
 router.get('/payments', getPayments);
+/**
+ * @swagger
+ * /admin/payouts:
+ *   get:
+ *     summary: List sitter payouts with full bank details for manual payment
+ *     tags: [Admin]
+ *     security: [{ bearerAuth: [] }]
+ *     parameters:
+ *       - in: query
+ *         name: payoutStatus
+ *         schema: { type: string, enum: [requested, paid, all], default: requested }
+ *     responses:
+ *       200:
+ *         description: Payouts returned
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 count: { type: integer }
+ *                 payouts:
+ *                   type: array
+ *                   items:
+ *                     type: object
+ *                     properties:
+ *                       bookingId: { type: string }
+ *                       payoutStatus: { type: string, enum: [requested, paid] }
+ *                       payoutRequestedAt: { type: string, format: date-time }
+ *                       amount: { type: number }
+ *                       currency: { type: string }
+ *                       payoutReference: { type: string }
+ *                       payoutPaidAt: { type: string, format: date-time, nullable: true }
+ *                       sitter: { type: object }
+ *                       mother: { type: object }
+ *                       bankDetails:
+ *                         type: object
+ *                         nullable: true
+ *                         properties:
+ *                           accountHolderName: { type: string }
+ *                           bankName: { type: string }
+ *                           accountNumber: { type: string }
+ *                           routingNumber: { type: string }
+ *                           accountType: { type: string }
+ *                           updatedAt: { type: string, format: date-time }
+ */
+router.get('/payouts', getPayouts);
 
 module.exports = router;

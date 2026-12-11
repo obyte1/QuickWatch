@@ -806,9 +806,10 @@
                                                                          "key":  "Authorization",
                                                                          "value":  "Bearer {{authToken}}"
                                                                      }
-                                                                 ]
+                                                                 ],
+                                                      "body":  {"mode": "raw", "raw": "{\n  \"accountHolderName\": \"Jane Doe\",\n  \"bankName\": \"Chase\",\n  \"accountNumber\": \"000123456789\",\n  \"routingNumber\": \"110000000\",\n  \"accountType\": \"checking\"\n}", "options": {"raw": {"language": "json"}}}
                                                   },
-                                      "name":  "Create payout account",
+                                      "name":  "Save payout bank details",
                                       "response":  [
 
                                                    ]
@@ -888,9 +889,10 @@
                                                                          "key":  "Authorization",
                                                                          "value":  "Bearer {{authToken}}"
                                                                      }
-                                                                 ]
+                                                                 ],
+                                                      "body":  {"mode": "raw", "raw": "{\n  \"reference\": \"ACH-12345\",\n  \"note\": \"Paid via bank transfer\"\n}", "options": {"raw": {"language": "json"}}}
                                                   },
-                                      "name":  "Process payout (admin)",
+                                      "name":  "Mark payout paid (admin)",
                                       "response":  [
 
                                                    ]

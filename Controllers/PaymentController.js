@@ -11,6 +11,11 @@ const stripe = stripeSecretKey
   ? require('stripe')(stripeSecretKey)
   : null;
 
+// Sent to the app with each payment so its Stripe key always matches the
+// account and mode (test/live) of STRIPE_SECRET_KEY.
+const stripePublishableKey = process.env.STRIPE_PUBLISHABLE_KEY?.trim() || null;
+const REUSABLE_INTENT_STATUSES = ['requires_payment_method', 'requires_confirmation', 'requires_action'];
+
 const getUserId = (req) => req.user?.id || req.user?._id;
 const getOrganizationEmail = () => process.env.ORGANIZATION_EMAIL || process.env.EMAIL_FROM;
 
@@ -54,18 +59,37 @@ exports.createCompletionPaymentIntent = async (req, res) => {
       return res.status(400).json({ message: 'A valid amount is required, or provide a numeric booking rateHour.' });
     }
 
-    let paymentIntent;
+    const currency = (req.body.currency || 'usd').toLowerCase();
+    const amountInCents = Math.round(amount * 100);
+    let paymentIntent = null;
     let payment = await Payment.findOne({ booking: booking._id, status: 'pending' });
+
+    // Reuse the pending intent only if it still belongs to this Stripe account
+    // (not left over from test mode or an old key), can still be paid, and
+    // matches the current amount.
     if (payment?.paymentIntentId) {
-      paymentIntent = await stripe.paymentIntents.retrieve(payment.paymentIntentId);
-    } else {
+      const existing = await stripe.paymentIntents.retrieve(payment.paymentIntentId).catch(() => null);
+      if (existing && REUSABLE_INTENT_STATUSES.includes(existing.status)
+        && existing.amount === amountInCents && existing.currency === currency) {
+        paymentIntent = existing;
+      } else if (existing && REUSABLE_INTENT_STATUSES.includes(existing.status)) {
+        await stripe.paymentIntents.cancel(existing.id).catch(() => null);
+      }
+    }
+
+    if (!paymentIntent) {
+      // US checkout: cards plus whatever is switched on in the Stripe dashboard
+      // (Apple Pay, Google Pay, Link, Cash App Pay, ...). Methods that need a
+      // redirect are allowed; the app passes a returnURL to PaymentSheet.
       paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(amount * 100),
-        currency: (req.body.currency || 'usd').toLowerCase(),
+        amount: amountInCents,
+        currency,
+        automatic_payment_methods: { enabled: true },
         description: `QuickWatch booking payment ${booking._id}`,
+        receipt_email: req.user.email || undefined,
         metadata: { bookingId: booking._id.toString(), motherId: getUserId(req).toString() },
       });
-      payment = await Payment.create({
+      const fields = {
         amount,
         currency: paymentIntent.currency,
         userEmail: req.user.email,
@@ -73,7 +97,13 @@ exports.createCompletionPaymentIntent = async (req, res) => {
         booking: booking._id,
         paymentIntentId: paymentIntent.id,
         status: 'pending',
-      });
+      };
+      if (payment) {
+        Object.assign(payment, fields);
+        await payment.save();
+      } else {
+        payment = await Payment.create(fields);
+      }
     }
 
     booking.paymentStatus = 'pending';
@@ -83,6 +113,9 @@ exports.createCompletionPaymentIntent = async (req, res) => {
       message: 'Payment page is ready. Confirm the card using the returned clientSecret.',
       clientSecret: paymentIntent.client_secret,
       paymentIntentId: paymentIntent.id,
+      publishableKey: stripePublishableKey,
+      merchantCountryCode: 'US',
+      merchantDisplayName: 'QuickWatch',
       amount,
       currency: paymentIntent.currency,
       payment,
@@ -146,65 +179,94 @@ exports.confirmCompletionPayment = async (req, res) => {
   }
 };
 
-exports.createPayoutAccount = async (req, res) => {
+const PAYOUT_ACCOUNT_TYPES = ['checking', 'savings'];
+
+const maskAccountNumber = (value = '') => (value ? `****${String(value).slice(-4)}` : '');
+
+const hasPayoutDetails = (details) => Boolean(
+  details?.accountHolderName && details?.bankName && details?.accountNumber && details?.routingNumber
+);
+
+// What the sitter sees about their own details: never the full account number.
+const toMaskedPayoutDetails = (details) => (hasPayoutDetails(details) ? {
+  accountHolderName: details.accountHolderName,
+  bankName: details.bankName,
+  accountNumberLast4: String(details.accountNumber).slice(-4),
+  accountNumberMasked: maskAccountNumber(details.accountNumber),
+  routingNumber: details.routingNumber,
+  accountType: details.accountType,
+  updatedAt: details.updatedAt,
+} : null);
+
+const validatePayoutDetails = (body = {}) => {
+  const clean = (value) => (typeof value === 'string' ? value.trim() : '');
+  const digits = (value) => clean(String(value ?? '')).replace(/[\s-]/g, '');
+  const details = {
+    accountHolderName: clean(body.accountHolderName),
+    bankName: clean(body.bankName),
+    accountNumber: digits(body.accountNumber),
+    routingNumber: digits(body.routingNumber),
+    accountType: clean(body.accountType).toLowerCase() || 'checking',
+  };
+
+  const errors = [];
+  if (!details.accountHolderName) errors.push('accountHolderName is required.');
+  if (!details.bankName) errors.push('bankName is required.');
+  if (!/^\d{4,17}$/.test(details.accountNumber)) errors.push('accountNumber must be 4 to 17 digits.');
+  if (!/^\d{9}$/.test(details.routingNumber)) errors.push('routingNumber must be 9 digits.');
+  if (!PAYOUT_ACCOUNT_TYPES.includes(details.accountType)) errors.push('accountType must be checking or savings.');
+  return { details, errors };
+};
+
+exports.savePayoutAccount = async (req, res) => {
   try {
-    if (!requireStripe(res)) return;
     if (req.user.role !== 'Babysitter') return res.status(403).json({ message: 'Only babysitters can set up payout details.' });
+
+    const { details, errors } = validatePayoutDetails(req.body);
+    if (errors.length) return res.status(400).json({ message: errors[0], errors });
 
     const user = await User.findById(getUserId(req));
     if (!user) return res.status(404).json({ message: 'User not found.' });
-    const country = req.body.country || 'US';
-    let account = user.stripeAccountId ? await stripe.accounts.retrieve(user.stripeAccountId) : null;
-    if (!account) {
-      account = await stripe.accounts.create({
-        type: 'express',
-        country,
-        email: user.Email,
-        capabilities: { transfers: { requested: true } },
-      });
-      user.stripeAccountId = account.id;
-    }
 
-    const accountLink = await stripe.accountLinks.create({
-      account: account.id,
-      refresh_url: req.body.refreshUrl || process.env.FRONTEND_URL || 'http://localhost:3000/settings/edit-payment',
-      return_url: req.body.returnUrl || process.env.FRONTEND_URL || 'http://localhost:3000/settings/edit-payment',
-      type: 'account_onboarding',
-    });
-    user.payoutAccountStatus = 'pending';
+    user.payoutDetails = { ...details, updatedAt: new Date() };
     await user.save();
 
-    return res.status(201).json({ message: 'Payout setup link created.', accountId: account.id, url: accountLink.url });
+    return res.status(200).json({
+      message: 'Payout details saved.',
+      configured: true,
+      status: 'submitted',
+      payoutDetails: toMaskedPayoutDetails(user.payoutDetails),
+    });
   } catch (error) {
-    console.error('createPayoutAccount error:', error);
-    return res.status(500).json({ message: 'Error creating payout setup.', error: error.message });
+    console.error('savePayoutAccount error:', error);
+    return res.status(500).json({ message: 'Error saving payout details.', error: error.message });
   }
 };
 
 exports.getPayoutAccount = async (req, res) => {
   try {
-    if (!requireStripe(res)) return;
-    const user = await User.findById(getUserId(req)).select('stripeAccountId payoutAccountStatus');
-    if (!user?.stripeAccountId) return res.status(200).json({ configured: false, status: 'not_started' });
-    const account = await stripe.accounts.retrieve(user.stripeAccountId);
-    const enabled = Boolean(account.charges_enabled && account.payouts_enabled);
-    if (enabled && user.payoutAccountStatus !== 'enabled') {
-      user.payoutAccountStatus = 'enabled';
-      await user.save();
-    }
-    return res.status(200).json({ configured: true, status: enabled ? 'enabled' : user.payoutAccountStatus, account });
+    const user = await User.findById(getUserId(req)).select('+payoutDetails');
+    if (!user) return res.status(404).json({ message: 'User not found.' });
+    const configured = hasPayoutDetails(user.payoutDetails);
+    return res.status(200).json({
+      configured,
+      status: configured ? 'submitted' : 'not_started',
+      payoutDetails: toMaskedPayoutDetails(user.payoutDetails),
+    });
   } catch (error) {
     console.error('getPayoutAccount error:', error);
-    return res.status(500).json({ message: 'Error fetching payout setup.', error: error.message });
+    return res.status(500).json({ message: 'Error fetching payout details.', error: error.message });
   }
 };
+
+exports.hasPayoutDetails = hasPayoutDetails;
 
 exports.requestPayout = async (req, res) => {
   try {
     const userId = getUserId(req);
-    const user = await User.findById(userId);
+    const user = await User.findById(userId).select('+payoutDetails');
     if (!user || user.role !== 'Babysitter') return res.status(403).json({ message: 'Only babysitters can request payment.' });
-    if (!user.stripeAccountId) return res.status(400).json({ message: 'Complete payment setup before requesting a payout.' });
+    if (!hasPayoutDetails(user.payoutDetails)) return res.status(400).json({ message: 'Add your bank details before requesting a payout.' });
 
     const booking = await Booking.findOne({ _id: req.params.bookingId, babysitter: userId });
     if (!booking) return res.status(404).json({ message: 'Booking not found.' });
@@ -232,7 +294,7 @@ exports.requestPayout = async (req, res) => {
       await sendEmail(
         organizationEmail,
         'Babysitter payout requested',
-        `<p>${user.FirstName} ${user.LastName} requested payment for booking ${booking._id}.</p><p>Stripe account: ${user.stripeAccountId}</p>`,
+        `<p>${user.FirstName} ${user.LastName} requested payment for booking ${booking._id}.</p><p>Pay to the bank account ending in ${String(user.payoutDetails.accountNumber).slice(-4)}. Full details are in the admin payouts list.</p>`,
         `Babysitter ${user.Email} requested payment for booking ${booking._id}.`
       );
     }
@@ -253,34 +315,33 @@ exports.requestPayout = async (req, res) => {
   }
 };
 
+// Admin records a payout they made manually (bank transfer, Zelle, etc.).
+// No money moves through Stripe here.
 exports.processPayout = async (req, res) => {
   try {
-    if (!requireStripe(res)) return;
-
     const booking = await Booking.findById(req.params.bookingId);
     if (!booking || booking.payoutStatus !== 'requested' || booking.paymentStatus !== 'paid') {
       return res.status(409).json({ message: 'This booking is not ready for payout.' });
     }
 
     const payment = await Payment.findOne({ booking: booking._id, status: 'succeeded' });
-    const sitter = await User.findById(booking.babysitter);
-    if (!payment || !sitter?.stripeAccountId) {
-      return res.status(400).json({ message: 'A successful payment and sitter payout account are required.' });
+    const sitter = await User.findById(booking.babysitter).select('+payoutDetails');
+    if (!payment) return res.status(400).json({ message: 'No successful payment was found for this booking.' });
+    if (!sitter || !hasPayoutDetails(sitter.payoutDetails)) {
+      return res.status(400).json({ message: 'The sitter has not added bank details yet.' });
     }
     if (payment.payoutStatus === 'paid') {
-      return res.status(200).json({ message: 'Payout has already been processed.', payment });
+      return res.status(200).json({ message: 'Payout has already been marked as paid.', payment });
     }
 
-    const transfer = await stripe.transfers.create({
-      amount: Math.round(payment.amount * 100),
-      currency: payment.currency,
-      destination: sitter.stripeAccountId,
-      description: `QuickWatch sitter payout for booking ${booking._id}`,
-      metadata: { bookingId: booking._id.toString(), sitterId: sitter._id.toString() },
-    });
+    const reference = typeof req.body?.reference === 'string' ? req.body.reference.trim() : '';
+    const note = typeof req.body?.note === 'string' ? req.body.note.trim() : '';
 
     payment.payoutStatus = 'paid';
-    payment.payoutTransferId = transfer.id;
+    payment.payoutReference = reference;
+    payment.payoutNote = note;
+    payment.payoutPaidAt = new Date();
+    payment.payoutPaidBy = getUserId(req);
     await payment.save();
     booking.payoutStatus = 'paid';
     await booking.save();
@@ -289,7 +350,7 @@ exports.processPayout = async (req, res) => {
       await sendEmail(
         sitter.Email,
         'Your QuickWatch payment has been sent',
-        `<p>Your payment for booking ${booking._id} has been sent to your connected payout account.</p>`,
+        `<p>Your payment for booking ${booking._id} has been sent to your bank account ending in ${String(sitter.payoutDetails.accountNumber).slice(-4)}.</p>${reference ? `<p>Reference: ${reference}</p>` : ''}`,
         `Your payment for booking ${booking._id} has been sent.`
       );
     }
@@ -298,11 +359,11 @@ exports.processPayout = async (req, res) => {
       userId: sitter._id,
       type: 'payout.paid',
       title: 'Payment sent',
-      message: 'Your payment has been sent to your connected payout account.',
-      data: { bookingId: booking._id.toString(), transferId: transfer.id, action: 'view_payment' },
+      message: 'Your payment has been sent to your bank account.',
+      data: { bookingId: booking._id.toString(), action: 'view_payment' },
     }).catch((error) => console.error('payout notification error:', error.message));
 
-    return res.status(200).json({ message: 'Payout sent to the sitter account.', transfer, booking, payment });
+    return res.status(200).json({ message: 'Payout marked as paid.', booking, payment });
   } catch (error) {
     console.error('processPayout error:', error);
     return res.status(500).json({ message: 'Error processing payout.', error: error.message });
